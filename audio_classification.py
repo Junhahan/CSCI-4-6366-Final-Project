@@ -1,11 +1,12 @@
 """
-Done :
+Data stage of the project:
 Index the dataset and run basic exploratory data analysis (EDA)
-isualize example waveforms and log-mel spectrograms
+Visualize example waveforms and log-mel spectrograms
 Preprocess audio (resample to 16 kHz, pad/trim to 1 s, log-mel spectrogram)
 
-Next : 
-train/validation/test splits and a baseline CNN classifier.
+Speaker-independent train / validation / test split, standardization, data augmentation
+
+The models, training and comparison are in train_models.py, which imports this file.
 """
 
 from pathlib import Path
@@ -13,11 +14,12 @@ from pathlib import Path
 import librosa
 import librosa.display
 import matplotlib
-
-matplotlib.use("Agg")  # save figures to files
+matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
+import tensorflow as tf
+from sklearn.model_selection import StratifiedGroupKFold
 
 # Configuration
 DATA_DIR = Path(__file__).resolve().parent / "Animals"
@@ -102,7 +104,7 @@ def log_mel(y: np.ndarray) -> np.ndarray:
 
 # Plot examples
 def plot_examples(df: pd.DataFrame) -> None:
-    fig, axes = plt.subplots(2, len(CLASSES), figsize=(14, 6))
+    fig, axes = plt.subplots(2, len(CLASSES), figsize=(14, 7), constrained_layout=True)
     # Plot waveforms
     for col, label in enumerate(CLASSES):
         path = df[df["label"] == label].iloc[0]["path"]
@@ -127,6 +129,88 @@ def featurize(df: pd.DataFrame) -> tuple[np.ndarray, np.ndarray]:
     return X[..., np.newaxis], y
 
 
+SPLIT_SEED = 42  # the split stays fixed; only model initialization / shuffling changes per seed
+
+
+# Features with speaker ids (used by train_models.py)
+def load_features() -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Return spectrograms X (n, 64, 101, 1), labels y and speaker ids. Cached after the first run."""
+    cache = OUT_DIR / "features.npz"
+    if cache.exists():
+        data = np.load(cache, allow_pickle=False)
+        if "speakers" in data:
+            return data["X"], data["y"], data["speakers"]
+    print("Computing log-mel spectrograms ...")
+    df = build_index()
+    X, y = featurize(df)
+    speakers = df["speaker"].to_numpy().astype(str)
+    np.savez_compressed(cache, X=X, y=y, speakers=speakers)
+    return X, y, speakers
+
+
+def speaker_split(y, speakers, seed: int = SPLIT_SEED):
+    """
+    Speaker-independent split: every clip from a speaker goes to the same set, so the test set only
+    has voices the model never heard. StratifiedGroupKFold keeps the class balance close to equal.
+    Test = 1 of 7 folds (~14%), validation = 1 of 6 folds of the rest (~14%), train = the rest (~71%).
+    """
+    idx = np.arange(len(y))
+    outer = StratifiedGroupKFold(n_splits=7, shuffle=True, random_state=seed)
+    rest, test = next(outer.split(idx, y, speakers))
+    inner = StratifiedGroupKFold(n_splits=6, shuffle=True, random_state=seed)
+    tr, va = next(inner.split(rest, y[rest], speakers[rest]))
+    train, val = rest[tr], rest[va]
+    # Sanity check: no speaker in more than one set
+    s_tr, s_va, s_te = set(speakers[train]), set(speakers[val]), set(speakers[test])
+    assert not (s_tr & s_va or s_tr & s_te or s_va & s_te), "speaker leakage between splits"
+    return train, val, test
+
+
+def standardize(X_train, *others):
+    """Standardize with mean/std from the training set only (no test leakage)."""
+    mean, std = X_train.mean(), X_train.std() + 1e-6
+    return [(X - mean) / std for X in (X_train, *others)]
+
+
+# Data augmentation (training set only)
+def augment(x, y):
+    """
+    x: one standardized spectrogram (mel, frames, 1).
+    - Random time shift of up to +/-10 frames (100 ms), filling the gap with the minimum value (silence)
+    - SpecAugment: one frequency mask (up to 8 mel bands) and one time mask (up to 15 frames)
+    """
+    n_mels, n_frames = x.shape[0], x.shape[1]
+    fill = tf.reduce_min(x)
+
+    shift = tf.random.uniform([], -10, 11, dtype=tf.int32)
+    x = tf.roll(x, shift=shift, axis=1)
+    frame_ids = tf.range(n_frames)[tf.newaxis, :, tf.newaxis]
+    wrapped = tf.logical_or(frame_ids < shift, frame_ids >= n_frames + shift)
+    x = tf.where(wrapped, fill, x)
+
+    def mask(x, axis_len, max_width, axis):
+        width = tf.random.uniform([], 0, max_width + 1, dtype=tf.int32)
+        start = tf.random.uniform([], 0, axis_len - width + 1, dtype=tf.int32)
+        ids = tf.range(axis_len)
+        m = tf.logical_and(ids >= start, ids < start + width)
+        m = tf.reshape(m, [-1, 1, 1] if axis == 0 else [1, -1, 1])
+        return tf.where(m, fill, x)
+
+    x = mask(x, n_mels, 8, axis=0)
+    x = mask(x, n_frames, 15, axis=1)
+    return x, y
+
+
+def make_datasets(X_train, y_train, X_val, y_val, batch_size: int, use_aug: bool, seed: int):
+    train = tf.data.Dataset.from_tensor_slices((X_train, y_train)).shuffle(len(y_train), seed=seed)
+    if use_aug:
+        train = train.map(augment, num_parallel_calls=tf.data.AUTOTUNE)
+    train = train.batch(batch_size).prefetch(tf.data.AUTOTUNE)
+    val = tf.data.Dataset.from_tensor_slices((X_val, y_val)).batch(batch_size)
+    return train, val
+
+
+
 def main() -> None:
     OUT_DIR.mkdir(exist_ok=True)
 
@@ -140,7 +224,8 @@ def main() -> None:
     X, y = featurize(df)
     print(f"Feature tensor: {X.shape}  (clips, mel bands, frames, channels)")
     print(f"Feature range: {X.min():.1f} to {X.max():.1f} dB")
-    np.savez_compressed(OUT_DIR / "features.npz", X=X, y=y)
+    np.savez_compressed(OUT_DIR / "features.npz", X=X, y=y,
+                        speakers=df["speaker"].to_numpy().astype(str))
 
 
 if __name__ == "__main__":
